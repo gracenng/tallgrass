@@ -154,9 +154,23 @@ async function reloadBlockPages() {
 // "block" rather than "redirect": redirect needs host permissions, which this
 // extension doesn't request. The request never reaches the site, and the tab
 // listeners below then swap Chrome's error page for blocked.html.
-async function applyBlockingRules(blacklist) {
-  await removeBlockingRules();
+//
+// Rule changes go through one queue and each is a single atomic
+// updateDynamicRules call. Two overlapping "remove, then add" sequences (e.g.
+// two quick list edits while blocked) used to both add rule 1 and throw
+// "Rule with id 1 does not have a unique ID".
+let rulesQueue = Promise.resolve();
+function applyBlockingRules(blacklist) {
+  const run = () => writeBlockingRules(blacklist);
+  rulesQueue = rulesQueue.then(run, run);
+  return rulesQueue;
+}
 
+function removeBlockingRules() {
+  return applyBlockingRules([]);
+}
+
+async function writeBlockingRules(blacklist) {
   const rules = blacklist.map((domain, i) => ({
     id: i + 1,
     priority: 1,
@@ -167,19 +181,16 @@ async function applyBlockingRules(blacklist) {
     },
   }));
 
-  if (rules.length > 0) {
-    await chrome.declarativeNetRequest.updateDynamicRules({ addRules: rules });
-  }
-}
-
-async function removeBlockingRules() {
+  // Removing the new IDs too makes the call safe even if rules changed
+  // outside this queue (e.g. left over from an older version).
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
-  const ids = existing.map((r) => r.id);
-  if (ids.length > 0) {
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: ids,
-    });
-  }
+  const removeRuleIds = [
+    ...new Set([...existing.map((r) => r.id), ...rules.map((r) => r.id)]),
+  ];
+  await chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds,
+    addRules: rules,
+  });
 }
 
 // --- Time Tracking ---
@@ -238,9 +249,22 @@ async function startTrackingIfNeeded() {
     if (!tracking || tracking.tabId !== tab.id) {
       await setTracking({ tabId: tab.id, domain: hostname, startTime: Date.now() });
     }
+    scheduleLimitCheck(data);
   } else if (tracking) {
     await setTracking(null);
   }
+}
+
+// Flush right when the time runs out instead of waiting up to a minute for
+// the heartbeat. The timeout covers a worker that stays awake; the alarm
+// wakes a stopped one (Chrome fires alarms no sooner than 30s out).
+let limitTimer = null;
+function scheduleLimitCheck(data) {
+  const remainingMs =
+    data.timeLimitMinutes * 60_000 - data.timeSpentMs - trackedElapsedMs();
+  clearTimeout(limitTimer);
+  limitTimer = setTimeout(flushTracking, Math.max(0, remainingMs) + 250);
+  chrome.alarms.create("limit", { when: Date.now() + Math.max(0, remainingMs) });
 }
 
 // --- Event Listeners ---
@@ -303,7 +327,7 @@ chrome.alarms.get("heartbeat").then((alarm) => {
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === "heartbeat") {
+  if (alarm.name === "heartbeat" || alarm.name === "limit") {
     await startTrackingIfNeeded();
     await updateBadge();
   }
