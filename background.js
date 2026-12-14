@@ -113,7 +113,7 @@ async function checkAndResetIfNewDay() {
       lastResetDate: today,
       isBlocked: false,
     });
-    await removeBlockingRules();
+    await syncBlockingRules();
     // Don't charge time from before midnight to today's budget.
     if (tracking) await setTracking({ ...tracking, startTime: Date.now() });
     return true;
@@ -155,22 +155,27 @@ async function reloadBlockPages() {
 // extension doesn't request. The request never reaches the site, and the tab
 // listeners below then swap Chrome's error page for blocked.html.
 //
-// Rule changes go through one queue and each is a single atomic
-// updateDynamicRules call. Two overlapping "remove, then add" sequences (e.g.
-// two quick list edits while blocked) used to both add rule 1 and throw
-// "Rule with id 1 does not have a unique ID".
+// The rules are never set directly: syncBlockingRules() makes them match
+// what's saved (a rule per site while isBlocked, none otherwise), reading the
+// saved state when it runs. A rule left behind by an interrupted update (e.g.
+// the worker stopping between the midnight reset and the rule removal) would
+// otherwise block the site with Chrome's error page all day while the popup
+// shows time left. Syncs run one at a time and each is a single atomic
+// updateDynamicRules call, so overlapping updates can't collide on rule IDs.
 let rulesQueue = Promise.resolve();
-function applyBlockingRules(blacklist) {
-  const run = () => writeBlockingRules(blacklist);
-  rulesQueue = rulesQueue.then(run, run);
+function syncBlockingRules() {
+  rulesQueue = rulesQueue.then(writeBlockingRules, writeBlockingRules);
   return rulesQueue;
 }
 
-function removeBlockingRules() {
-  return applyBlockingRules([]);
+function ruleKey(rule) {
+  return rule.id + " " + rule.action.type + " " + rule.condition.urlFilter;
 }
 
-async function writeBlockingRules(blacklist) {
+// Returns true if the rules had to change.
+async function writeBlockingRules() {
+  const data = await getData();
+  const blacklist = data.isBlocked ? data.blacklist : [];
   const rules = blacklist.map((domain, i) => ({
     id: i + 1,
     priority: 1,
@@ -181,9 +186,13 @@ async function writeBlockingRules(blacklist) {
     },
   }));
 
+  const existing = await chrome.declarativeNetRequest.getDynamicRules();
+  const have = existing.map(ruleKey).sort().join("\n");
+  const want = rules.map(ruleKey).sort().join("\n");
+  if (have === want) return false;
+
   // Removing the new IDs too makes the call safe even if rules changed
   // outside this queue (e.g. left over from an older version).
-  const existing = await chrome.declarativeNetRequest.getDynamicRules();
   const removeRuleIds = [
     ...new Set([...existing.map((r) => r.id), ...rules.map((r) => r.id)]),
   ];
@@ -191,6 +200,7 @@ async function writeBlockingRules(blacklist) {
     removeRuleIds,
     addRules: rules,
   });
+  return true;
 }
 
 // --- Time Tracking ---
@@ -223,7 +233,7 @@ async function doFlush() {
   if (newTimeSpent >= limitMs && data.blacklist.length > 0) {
     await chrome.storage.local.set({ isBlocked: true });
     await setTracking(null);
-    await applyBlockingRules(data.blacklist);
+    await syncBlockingRules();
     await redirectAllBlockedTabs(data.blacklist);
   }
 }
@@ -296,6 +306,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       await updateBadge();
       return;
     }
+    // Not blocked, so a listed site must load. If a leftover rule just
+    // blocked it, clear the rule and load the page again.
+    const hostname = tab.url && getDomain(tab.url);
+    if (hostname && isDomainBlacklisted(hostname, data.blacklist)) {
+      if (await syncBlockingRules()) chrome.tabs.reload(tabId).catch(() => {});
+    }
     await startTrackingIfNeeded();
     await updateBadge();
   }
@@ -328,6 +344,7 @@ chrome.alarms.get("heartbeat").then((alarm) => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === "heartbeat" || alarm.name === "limit") {
+    await syncBlockingRules();
     await startTrackingIfNeeded();
     await updateBadge();
   }
@@ -368,12 +385,10 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "local") return;
 
   if (changes.blacklist) {
+    // Sites added while blocked take effect right away.
+    await syncBlockingRules();
     const data = await getData();
-    // Re-apply blocking rules if currently blocked so new list takes effect
-    if (data.isBlocked) {
-      await applyBlockingRules(data.blacklist);
-      await redirectAllBlockedTabs(data.blacklist);
-    }
+    if (data.isBlocked) await redirectAllBlockedTabs(data.blacklist);
   }
 
   if (changes.blacklist || changes.timeLimitMinutes) {
@@ -394,12 +409,10 @@ async function init() {
   await chrome.storage.session.set({ active: true });
 
   await checkAndResetIfNewDay();
+  await syncBlockingRules();
   const data = await getData();
   if (data.isBlocked) {
-    if (!active) {
-      await applyBlockingRules(data.blacklist);
-      await reloadBlockPages();
-    }
+    if (!active) await reloadBlockPages();
     await redirectAllBlockedTabs(data.blacklist);
   } else {
     await startTrackingIfNeeded();
