@@ -6,7 +6,6 @@ const DEFAULTS = {
   blacklist: [],
   timeLimitMinutes: 30,
   timeSpentMs: 0,
-  lastResetDate: todayString(),
   isBlocked: false,
 };
 
@@ -37,8 +36,7 @@ function trackedElapsedMs() {
 
 // --- Helpers ---
 
-function todayString() {
-  const d = new Date();
+function todayString(d = new Date()) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
@@ -47,7 +45,8 @@ function todayString() {
 
 function getDomain(url) {
   try {
-    return new URL(url).hostname;
+    // "site.com." is the same site as "site.com".
+    return new URL(url).hostname.replace(/\.$/, "");
   } catch {
     return null;
   }
@@ -104,16 +103,33 @@ async function updateBadge() {
 
 // --- Daily Reset ---
 
+// Only called from doFlush, inside the flush queue, so a reset can't
+// interleave with a flush that read yesterday's totals.
 async function checkAndResetIfNewDay() {
-  const data = await getData();
+  // No default for lastResetDate: a default of "today" made a missing value
+  // look current forever, so the reset never ran on a fresh install.
+  const { lastResetDate } = await chrome.storage.local.get("lastResetDate");
   const today = todayString();
-  if (data.lastResetDate !== today) {
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  // Reset when the date moves forward. A stored date up to a day ahead means
+  // the clock went back (e.g. flying west), so keep today's budget; further
+  // ahead than that means the clock was wrong, so start over.
+  if (
+    !lastResetDate ||
+    lastResetDate < today ||
+    lastResetDate > todayString(tomorrow)
+  ) {
+    const { isBlocked: wasBlocked, blacklist } = await getData();
     await chrome.storage.local.set({
       timeSpentMs: 0,
       lastResetDate: today,
       isBlocked: false,
     });
-    await syncBlockingRules();
+    // Removing rules restores the tabs itself; if there were none to remove,
+    // still send block pages back.
+    const rulesChanged = await syncBlockingRules();
+    if (wasBlocked && !rulesChanged) await restoreTabsAfterBlock(blacklist);
     // Don't charge time from before midnight to today's budget.
     if (tracking) await setTracking({ ...tracking, startTime: Date.now() });
     return true;
@@ -123,10 +139,13 @@ async function checkAndResetIfNewDay() {
 
 // --- Blocking ---
 
+// The block page is given the address it replaced, so it can load it again
+// once the time resets.
 function redirectIfBlacklisted(tabId, url, blacklist) {
   const hostname = url && getDomain(url);
   if (hostname && isDomainBlacklisted(hostname, blacklist)) {
-    chrome.tabs.update(tabId, { url: BLOCKED_PAGE }).catch(() => {});
+    const page = BLOCKED_PAGE + "?from=" + encodeURIComponent(url);
+    chrome.tabs.update(tabId, { url: page }).catch(() => {});
   }
 }
 
@@ -146,7 +165,7 @@ async function reloadBlockPages() {
   for (const tab of tabs) {
     const url = tab.url || tab.pendingUrl || "";
     if (url.startsWith(BLOCKED_PAGE)) {
-      chrome.tabs.update(tab.id, { url: BLOCKED_PAGE }).catch(() => {});
+      chrome.tabs.update(tab.id, { url }).catch(() => {});
     }
   }
 }
@@ -164,12 +183,38 @@ async function reloadBlockPages() {
 // updateDynamicRules call, so overlapping updates can't collide on rule IDs.
 let rulesQueue = Promise.resolve();
 function syncBlockingRules() {
-  rulesQueue = rulesQueue.then(writeBlockingRules, writeBlockingRules);
+  const run = () =>
+    writeBlockingRules().catch((err) => {
+      console.warn("Tallgrass: could not update blocking rules", err);
+      return false;
+    });
+  rulesQueue = rulesQueue.then(run);
   return rulesQueue;
 }
 
 function ruleKey(rule) {
-  return rule.id + " " + rule.action.type + " " + rule.condition.urlFilter;
+  return rule.id + " " + rule.action.type + " " + JSON.stringify(rule.condition);
+}
+
+// When blocking ends, send block pages back to the address they replaced, and
+// reload tabs on a listed site: those can only be showing Chrome's error page.
+// Runs after the rules are removed, so the pages don't hit them again.
+async function restoreTabsAfterBlock(blacklist) {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    const url = tab.url || "";
+    if (url.startsWith(BLOCKED_PAGE)) {
+      const from = new URL(url).searchParams.get("from");
+      if (from && /^https?:\/\//.test(from)) {
+        chrome.tabs.update(tab.id, { url: from }).catch(() => {});
+      }
+    } else {
+      const hostname = getDomain(url);
+      if (hostname && isDomainBlacklisted(hostname, blacklist)) {
+        chrome.tabs.reload(tab.id).catch(() => {});
+      }
+    }
+  }
 }
 
 // Returns true if the rules had to change.
@@ -180,10 +225,11 @@ async function writeBlockingRules() {
     id: i + 1,
     priority: 1,
     action: { type: "block" },
-    condition: {
-      urlFilter: "||" + domain + "^", // ^ so "x.com" doesn't match "x.company.com"
-      resourceTypes: ["main_frame"],
-    },
+    // requestDomains matches the domain and its subdomains, but not
+    // lookalikes ("x.com" doesn't match "x.company.com").
+    // A trailing-dot address ("x.com.") isn't matched here; the tab
+    // listeners redirect it instead.
+    condition: { requestDomains: [domain], resourceTypes: ["main_frame"] },
   }));
 
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
@@ -200,6 +246,9 @@ async function writeBlockingRules() {
     removeRuleIds,
     addRules: rules,
   });
+  if (existing.length > 0 && rules.length === 0) {
+    await restoreTabsAfterBlock(data.blacklist);
+  }
   return true;
 }
 
@@ -209,7 +258,9 @@ async function writeBlockingRules() {
 // timeSpentMs and drop each other's time.
 let flushQueue = Promise.resolve();
 function flushTracking() {
-  flushQueue = flushQueue.then(doFlush, doFlush);
+  const run = () =>
+    doFlush().catch((err) => console.warn("Tallgrass: flush failed", err));
+  flushQueue = flushQueue.then(run);
   return flushQueue;
 }
 
@@ -247,9 +298,13 @@ async function startTrackingIfNeeded() {
     return;
   }
 
+  // Only count time while Chrome itself is focused. The last focused window
+  // stays "last focused" after switching to another app, so check .focused,
+  // or the heartbeat would restart tracking while Chrome is in the background.
   let tab;
   try {
-    [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const win = await chrome.windows.getLastFocused({ populate: true });
+    if (win.focused) tab = win.tabs.find((t) => t.active);
   } catch {
     return;
   }
@@ -307,10 +362,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       return;
     }
     // Not blocked, so a listed site must load. If a leftover rule just
-    // blocked it, clear the rule and load the page again.
+    // blocked it, the sync clears the rule and reloads the tab.
     const hostname = tab.url && getDomain(tab.url);
     if (hostname && isDomainBlacklisted(hostname, data.blacklist)) {
-      if (await syncBlockingRules()) chrome.tabs.reload(tabId).catch(() => {});
+      await syncBlockingRules();
     }
     await startTrackingIfNeeded();
     await updateBadge();
@@ -355,7 +410,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "getStatus") {
     (async () => {
-      await checkAndResetIfNewDay();
+      await flushTracking(); // also runs the daily reset
       let data = await getData();
       let liveTimeSpentMs = data.timeSpentMs + trackedElapsedMs();
 
@@ -408,7 +463,7 @@ async function init() {
   const { active } = await chrome.storage.session.get("active");
   await chrome.storage.session.set({ active: true });
 
-  await checkAndResetIfNewDay();
+  await flushTracking(); // also runs the daily reset
   await syncBlockingRules();
   const data = await getData();
   if (data.isBlocked) {

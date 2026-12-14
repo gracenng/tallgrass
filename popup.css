@@ -88,8 +88,14 @@ body {
   display: flex;
 }
 
+/* Pause mark drawn in CSS: the ⏸ character renders as an emoji on macOS. */
 .blocked-icon {
   flex-shrink: 0;
+  width: 3px;
+  height: 10px;
+  border-left: 3px solid currentColor;
+  border-right: 3px solid currentColor;
+  box-sizing: content-box;
 }
 
 /* --- Sections --- */

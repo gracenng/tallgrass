@@ -46,18 +46,19 @@ Declares the extension for Chrome. Manifest V3. Permissions used:
 
 - **storage** — save blacklist, time data, and blocked state locally
 - **tabs** — read the active tab's URL to know when you're on a blacklisted site
-- **alarms** — 1-minute heartbeat to flush tracked time (survives service worker restarts)
-- **declarativeNetRequest** — redirect blacklisted domains to the block page when the limit is hit
-- **host_permissions (`<all_urls>`)** — required by declarativeNetRequest to intercept any domain
+- **alarms** — 1-minute heartbeat to flush tracked time, plus an alarm for the moment the limit runs out (both survive service worker restarts)
+- **declarativeNetRequest** — block requests to blacklisted domains once the limit is hit
+
+No host permissions are requested.
 
 ### background.js
 
-The core engine. Runs as a service worker with no persistent state beyond `chrome.storage.local`.
+The core engine. Runs as a service worker. Settings and daily totals live in `chrome.storage.local`; the in-progress tracking session lives in `chrome.storage.session` so it survives the worker being stopped.
 
-- **Time tracking**: listens to tab activation, tab URL changes, and window focus events. When the active tab is on a blacklisted domain, it records a start timestamp in memory. Time is flushed to storage on tab switches, window blur, and a 1-minute alarm heartbeat.
+- **Time tracking**: listens to tab activation, tab URL changes, and window focus events. When the active tab of the focused Chrome window is on a blacklisted domain, it records a start timestamp. Time is flushed to storage on tab switches, window blur, and a 1-minute alarm heartbeat. Time isn't counted while Chrome itself is in the background.
 - **Domain matching**: checks if a tab's hostname matches or is a subdomain of any blacklisted domain (e.g. blocking `twitter.com` also blocks `mobile.twitter.com`).
-- **Blocking**: when accumulated time hits the limit, applies `declarativeNetRequest` redirect rules for every blacklisted domain and redirects the current tab to `blocked.html`.
-- **Daily reset**: compares `lastResetDate` to today on every event. On a new day, resets time to zero, clears the blocked state, and removes all redirect rules.
+- **Blocking**: when accumulated time hits the limit, sets the blocked state, adds a `declarativeNetRequest` block rule for every blacklisted domain, and sends open tabs on those domains to `blocked.html`. The rules are always rebuilt from the saved blocked state, on every worker start and heartbeat, so they can't drift from it.
+- **Daily reset**: when the local date moves past `lastResetDate`, resets time to zero, clears the blocked state, removes the rules, and sends block pages back to the sites they replaced.
 - **Badge**: shows elapsed time on the extension icon when on a tracked site. Color shifts from blue to orange (50%) to red (75%).
 - **Message handler**: responds to `getStatus` messages from the popup with real-time data (stored time + unflushed in-memory elapsed), and triggers an immediate block if the limit is exceeded.
 
@@ -73,7 +74,7 @@ When blocked, the timer turns red, a banner appears, and all controls are disabl
 
 ### blocked.html / blocked.css / blocked.js
 
-The full-page block screen shown when the time limit is reached (via declarativeNetRequest redirect). Shows:
+The full-page block screen shown when the time limit is reached. Shows:
 
 - A calm message
 - Total time spent today

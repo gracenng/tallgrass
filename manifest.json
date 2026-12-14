@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tallgrass",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "A simple, privacy-respecting website blocker. Limit time on distracting sites.",
   "permissions": [
     "storage",
@@ -24,11 +24,5 @@
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
-  },
-  "web_accessible_resources": [
-    {
-      "resources": ["blocked.html", "blocked.css", "blocked.js"],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  }
 }

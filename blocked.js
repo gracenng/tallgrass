@@ -36,6 +36,18 @@ async function render() {
   );
 }
 
+// If this page is opened or restored (back/forward cache) after blocking has
+// ended, load the address it replaced. Open block pages are sent back by the
+// background script when the time resets.
+const from = new URLSearchParams(location.search).get("from");
+
+window.addEventListener("pageshow", async () => {
+  const { isBlocked } = await chrome.storage.local.get({ isBlocked: true });
+  if (isBlocked === false && from && /^https?:\/\//.test(from)) {
+    location.replace(from);
+  }
+});
+
 render();
 
 // Update countdown every minute

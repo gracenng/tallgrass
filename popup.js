@@ -81,6 +81,22 @@ async function render() {
     limitSection.classList.remove("disabled");
   }
   siteCount.textContent = blacklist.length;
+
+  // render() runs every second; only rebuild the list when it changed, so
+  // keyboard focus and in-flight clicks on the remove buttons aren't lost.
+  const listKey = JSON.stringify([blacklist, isBlocked]);
+  if (listKey !== renderedListKey) {
+    renderedListKey = listKey;
+    renderSiteList(blacklist, isBlocked);
+  }
+
+  // Limit display
+  limitValue.textContent = timeLimitMinutes + " min";
+}
+
+let renderedListKey = null;
+
+function renderSiteList(blacklist, isBlocked) {
   siteList.innerHTML = "";
 
   if (blacklist.length === 0) {
@@ -109,9 +125,6 @@ async function render() {
       siteList.appendChild(item);
     });
   }
-
-  // Limit display
-  limitValue.textContent = timeLimitMinutes + " min";
 }
 
 // --- Actions ---
